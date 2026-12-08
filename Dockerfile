@@ -40,7 +40,7 @@ RUN npm ci
 COPY . .
 
 RUN npm run build \
-    && composer dump-autoload --optimize \
+    && composer dump-autoload --optimize --no-scripts \
     && chown -R www-data:www-data storage bootstrap/cache public \
     && chmod -R 775 public storage bootstrap/cache
 

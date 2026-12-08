@@ -63,6 +63,7 @@ fi
 rm -f /var/www/html/bootstrap/cache/config.php
 php artisan config:clear --no-interaction || true
 
+php artisan package:discover --ansi --no-interaction
 # ─────────────────────────────────────────────────────────────────────────────
 # Jalankan migrasi
 # ─────────────────────────────────────────────────────────────────────────────
