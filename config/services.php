@@ -50,7 +50,9 @@ return [
     'firebase' => [
         'enabled' => env('FIREBASE_ENABLED', false),
         'project_id' => env('FIREBASE_PROJECT_ID'),
-        'private_key' => env('FIREBASE_PRIVATE_KEY'),
+        'private_key' => "-----BEGIN PRIVATE KEY-----\n"
+                        . chunk_split(trim((string) env('FIREBASE_PRIVATE_KEY')), 64, "\n")
+                        . "-----END PRIVATE KEY-----\n",
         'client_email' => env('FIREBASE_CLIENT_EMAIL'),
         'access_token' => env('FIREBASE_ACCESS_TOKEN'),
         'api_key' => env('FIREBASE_API_KEY'),
