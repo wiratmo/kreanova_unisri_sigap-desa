@@ -1,6 +1,7 @@
 @extends('layouts.dashboard-rt')
 
 @php
+    use App\Enums\CatatanVerifikasiRt;
     use App\Enums\LaporanStatus;
     use Illuminate\Support\Facades\Storage;
 
@@ -9,7 +10,8 @@
         || $laporan->status === LaporanStatus::DIINSTRUKSIKAN;
 
     $canForwardKades = $laporan->status === LaporanStatus::DIVERIFIKASI_RT && $laporan->jalur_penanganan === 'kades';
-    $hasAction = $laporan->status === LaporanStatus::BARU || $canProgressOrFinish || $canForwardKades;
+    $canRankRt = $laporan->isEditableByRtForPrioritas();
+    $hasAction = $laporan->status === LaporanStatus::BARU || $canProgressOrFinish || $canForwardKades || $canRankRt;
 
     $defaultVerifyTab = $errors->has('catatan_rt') && old('_action_mode') === 'tolak' ? 'tolak' : 'verifikasi';
     $defaultProgressTab = ($errors->has('foto_sebelum') || $errors->has('foto_sesudah') || $errors->has('konfirmasi')) ? 'selesai' : 'progres';
@@ -37,6 +39,9 @@
             </x-button>
 
             <div class="flex flex-wrap items-center gap-1.5">
+                <x-badge :tone="$laporan->prioritasEnum()->tone()">
+                    {{ $laporan->prioritasBadgeLabel() }}
+                </x-badge>
                 @if ($laporan->urgensi)
                     <x-badge :tone="$laporan->urgensi === 'tinggi' ? 'danger' : ($laporan->urgensi === 'sedang' ? 'warning' : 'neutral')">
                         Urgensi {{ ucfirst($laporan->urgensi) }}
@@ -253,10 +258,26 @@
                     </x-card>
                 </div>
 
-                <div x-show="isDesktop || mobileTab === 'aksi'">
+                <div x-show="isDesktop || mobileTab === 'aksi'" class="space-y-4">
+                    @if ($canRankRt)
+                        <x-laporan-prioritas-form
+                            :laporan="$laporan"
+                            :action="route('rt.laporan.prioritas', $laporan)"
+                            title="Peringkat Prioritas Ketua RT"
+                            subtitle="Prioritas awal berasal dari kategori laporan; atur tingkat atau peringkat urutan untuk penanganan RT"
+                        />
+                    @endif
+
                     @if ($laporan->status === LaporanStatus::BARU)
                         <x-card title="Tindakan Verifikasi RT">
-                            <div x-data="{ actionTab: '{{ $defaultVerifyTab }}' }" class="space-y-4">
+                            <div
+                                x-data="{
+                                    actionTab: '{{ $defaultVerifyTab }}',
+                                    catatanVerify: @js(old('_action_mode') !== 'tolak' ? old('catatan_rt', '') : ''),
+                                    catatanReject: @js(old('_action_mode') === 'tolak' ? old('catatan_rt', '') : ''),
+                                }"
+                                class="space-y-4"
+                            >
                                 <div class="grid grid-cols-2 gap-1 p-1 rounded-full bg-primary-softer/80 ring-1 ring-primary/[0.08] text-xs font-semibold">
                                     <button
                                         type="button"
@@ -283,21 +304,120 @@
 
                                     <div>
                                         <label for="jalur_penanganan" class="block text-xs font-semibold text-ink mb-1.5">Jalur Penanganan <span class="text-danger">*</span></label>
-                                        <select id="jalur_penanganan" name="jalur_penanganan" required class="w-full h-11 px-3.5 rounded-xl bg-white ring-1 ring-primary/[0.15] text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/30">
+                                        <select id="jalur_penanganan" name="jalur_penanganan" required class="w-full h-11 px-4 rounded-xl bg-white ring-1 ring-primary/[0.15] text-sm text-ink focus:outline-none focus:ring-2 focus:ring-primary/30">
                                             <option value="mandiri" @selected(old('jalur_penanganan', 'mandiri') === 'mandiri')>Tangani Mandiri RT</option>
                                             <option value="kades" @selected(old('jalur_penanganan') === 'kades')>Ajukan ke Kepala Desa</option>
                                         </select>
                                         @error('jalur_penanganan') <p class="mt-1 text-xs text-danger">{{ $message }}</p> @enderror
                                     </div>
 
-                                    <div>
-                                        <label for="foto_verifikasi" class="block text-xs font-semibold text-ink mb-1.5">Foto Cek Lapangan (1–3 foto) <span class="text-danger">*</span></label>
-                                        <input id="foto_verifikasi" type="file" name="foto_verifikasi[]" multiple accept="image/png,image/jpeg,image/webp" required class="block w-full text-xs text-ink-soft file:mr-3 file:py-2 file:px-3.5 file:rounded-full file:border-0 file:bg-primary-light file:text-primary file:font-semibold">
+                                    @php
+                                        $fotoLaporanBawaan = $laporan->defaultVerifikasiFotoPaths();
+                                        $hasFotoBawaan = count($fotoLaporanBawaan) > 0;
+                                    @endphp
+
+                                    <div
+                                        x-data="{
+                                            hasFotoBawaan: @js($hasFotoBawaan),
+                                            useLaporanFoto: @js($hasFotoBawaan && old('gunakan_foto_laporan', '1') !== '0'),
+                                            selectedCount: 0,
+                                        }"
+                                        class="space-y-2"
+                                    >
+                                        <div class="flex items-center justify-between gap-2">
+                                            <label for="foto_verifikasi" class="block text-xs font-semibold text-ink">
+                                                Foto Cek Lapangan (1–3 foto) <span class="text-danger">*</span>
+                                            </label>
+                                            @if ($hasFotoBawaan)
+                                                <span
+                                                    x-show="useLaporanFoto && selectedCount === 0"
+                                                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-primary-light text-primary text-[10.5px] font-semibold"
+                                                >
+                                                    <i data-lucide="sparkles" class="w-3 h-3"></i>
+                                                    Otomatis dari Foto Laporan
+                                                </span>
+                                            @endif
+                                        </div>
+
+                                        @if ($hasFotoBawaan)
+                                            <input type="hidden" name="gunakan_foto_laporan" :value="(useLaporanFoto && selectedCount === 0) ? '1' : '0'">
+
+                                            <div class="p-3 rounded-2xl bg-primary-softer/70 ring-1 ring-primary/15 space-y-2.5">
+                                                <div class="flex items-center justify-between gap-2">
+                                                    <label class="inline-flex items-center gap-2 text-xs font-semibold text-ink cursor-pointer">
+                                                        <input
+                                                            type="checkbox"
+                                                            x-model="useLaporanFoto"
+                                                            @change="if (useLaporanFoto) { selectedCount = 0; $refs.fotoVerifikasiInput.value = ''; }"
+                                                            class="rounded border-primary/30 text-primary focus:ring-primary/30"
+                                                        >
+                                                        <span>Gunakan foto dari laporan warga ({{ count($fotoLaporanBawaan) }} foto)</span>
+                                                    </label>
+                                                </div>
+
+                                                <div x-show="useLaporanFoto && selectedCount === 0" class="grid grid-cols-3 gap-2">
+                                                    @foreach ($fotoLaporanBawaan as $bawaanPath)
+                                                        @php
+                                                            $bawaanUrl = \App\Models\Laporan::resolvePublicPathUrl($bawaanPath) ?? Storage::disk('public')->url($bawaanPath);
+                                                        @endphp
+                                                        <img
+                                                            src="{{ $bawaanUrl }}"
+                                                            data-lightbox
+                                                            data-title="Foto Laporan Otomatis — {{ $laporan->nomor_laporan }}"
+                                                            alt="Foto Cek Lapangan Otomatis"
+                                                            class="rounded-xl h-16 w-full object-cover ring-1 ring-primary/15 cursor-zoom-in hover:opacity-90 transition"
+                                                        >
+                                                    @endforeach
+                                                </div>
+                                            </div>
+                                        @endif
+
+                                        <div>
+                                            <input
+                                                id="foto_verifikasi"
+                                                x-ref="fotoVerifikasiInput"
+                                                type="file"
+                                                name="foto_verifikasi[]"
+                                                multiple
+                                                accept="image/png,image/jpeg,image/webp"
+                                                :required="!hasFotoBawaan || !useLaporanFoto"
+                                                @change="selectedCount = $event.target.files ? $event.target.files.length : 0; if (selectedCount > 0) { useLaporanFoto = false; }"
+                                                class="block w-full text-xs text-ink-soft file:mr-3 file:py-2 file:px-3.5 file:rounded-full file:border-0 file:bg-primary-light file:text-primary file:font-semibold"
+                                            >
+                                            @if ($hasFotoBawaan)
+                                                <p class="mt-1 text-[11px] text-ink-soft" x-show="useLaporanFoto && selectedCount === 0">
+                                                    Foto cek lapangan otomatis menggunakan foto laporan warga. Pilih file di atas hanya jika ingin menggantinya dengan foto cek lapangan baru.
+                                                </p>
+                                            @endif
+                                        </div>
+
                                         @error('foto_verifikasi') <p class="mt-1 text-xs text-danger">{{ $message }}</p> @enderror
                                         @error('foto_verifikasi.*') <p class="mt-1 text-xs text-danger">{{ $message }}</p> @enderror
                                     </div>
 
-                                    <x-textarea label="Catatan Verifikasi (min. 20 karakter)" name="catatan_rt" rows="3" placeholder="Jelaskan kondisi aktual di lapangan..." required />
+                                    <div>
+                                        <label for="preset_catatan_verifikasi" class="block text-xs font-semibold text-ink mb-1.5">
+                                            Template Catatan Cepat (Enum)
+                                        </label>
+                                        <select
+                                            id="preset_catatan_verifikasi"
+                                            @change="catatanVerify = $event.target.value"
+                                            class="w-full h-10 px-4 rounded-xl bg-primary-softer/60 ring-1 ring-primary/[0.15] text-xs font-medium text-ink focus:outline-none focus:ring-2 focus:ring-primary/30"
+                                        >
+                                            <option value="">— Kosongkan / tulis bebas di bawah —</option>
+                                            @foreach (CatatanVerifikasiRt::approvalOptions() as $preset)
+                                                <option value="{{ $preset->value }}">{{ $preset->label() }}</option>
+                                            @endforeach
+                                        </select>
+                                    </div>
+
+                                    <x-textarea
+                                        label="Catatan Verifikasi (Opsional)"
+                                        name="catatan_rt"
+                                        rows="3"
+                                        x-model="catatanVerify"
+                                        placeholder="Boleh dikosongkan, pilih template enum di atas, atau tulis langsung..."
+                                    />
 
                                     <x-button type="submit" variant="primary" size="md" icon="check-circle" class="w-full">
                                         Setujui &amp; Verifikasi
@@ -309,7 +429,29 @@
                                     @csrf
                                     <input type="hidden" name="_action_mode" value="tolak">
 
-                                    <x-textarea label="Alasan Penolakan (min. 20 karakter)" name="catatan_rt" rows="3" placeholder="Sampaikan alasan penolakan yang jelas kepada pelapor..." required />
+                                    <div>
+                                        <label for="preset_catatan_tolak" class="block text-xs font-semibold text-ink mb-1.5">
+                                            Template Alasan Cepat (Enum)
+                                        </label>
+                                        <select
+                                            id="preset_catatan_tolak"
+                                            @change="catatanReject = $event.target.value"
+                                            class="w-full h-10 px-4 rounded-xl bg-danger/[0.04] ring-1 ring-danger/20 text-xs font-medium text-ink focus:outline-none focus:ring-2 focus:ring-danger/30"
+                                        >
+                                            <option value="">— Kosongkan / tulis bebas di bawah —</option>
+                                            @foreach (CatatanVerifikasiRt::rejectionOptions() as $preset)
+                                                <option value="{{ $preset->value }}">{{ $preset->label() }}</option>
+                                            @endforeach
+                                        </select>
+                                    </div>
+
+                                    <x-textarea
+                                        label="Alasan Penolakan (Opsional)"
+                                        name="catatan_rt"
+                                        rows="3"
+                                        x-model="catatanReject"
+                                        placeholder="Boleh dikosongkan, pilih alasan enum di atas, atau tulis langsung..."
+                                    />
 
                                     <x-button type="submit" variant="danger" size="md" icon="x-circle" class="w-full">
                                         Tolak Laporan

@@ -3,12 +3,14 @@
 namespace App\Models;
 
 use App\Enums\LaporanStatus;
+use App\Enums\PrioritasLaporan;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
 use Illuminate\Support\Facades\Storage;
+use Spatie\Activitylog\Models\Activity;
 use Spatie\Activitylog\Models\Concerns\LogsActivity;
 use Spatie\Activitylog\Support\LogOptions;
 
@@ -39,6 +41,7 @@ class Laporan extends Model
         'alamat_lokasi',
         'foto',
         'prioritas',
+        'peringkat_prioritas',
         'poin_laporan',
         'ai_verified',
         'ai_urgensi',
@@ -81,6 +84,7 @@ class Laporan extends Model
             'latitude' => 'float',
             'longitude' => 'float',
             'poin_laporan' => 'integer',
+            'peringkat_prioritas' => 'integer',
             'ai_verified' => 'boolean',
             'ai_skor_urgensi' => 'integer',
             'ai_analyzed_at' => 'datetime',
@@ -125,6 +129,50 @@ class Laporan extends Model
         });
     }
 
+    public function scopeOrderByPrioritasDanPeringkat(Builder $query): Builder
+    {
+        return $query
+            ->orderByRaw("CASE prioritas WHEN 'tinggi' THEN 1 WHEN 'sedang' THEN 2 ELSE 3 END ASC")
+            ->orderByRaw('CASE WHEN peringkat_prioritas IS NULL THEN 1 ELSE 0 END ASC')
+            ->orderBy('peringkat_prioritas')
+            ->latest('id');
+    }
+
+    public function prioritasEnum(): PrioritasLaporan
+    {
+        return PrioritasLaporan::tryFrom((string) $this->prioritas) ?? PrioritasLaporan::SEDANG;
+    }
+
+    public function prioritasBadgeLabel(): string
+    {
+        $label = 'Prioritas '.$this->prioritasEnum()->label();
+
+        return $this->peringkat_prioritas
+            ? "Peringkat #{$this->peringkat_prioritas} · {$this->prioritasEnum()->label()}"
+            : $label;
+    }
+
+    public function isEditableByRtForPrioritas(): bool
+    {
+        return match ($this->status) {
+            LaporanStatus::BARU, LaporanStatus::DITINJAU_ULANG => true,
+            LaporanStatus::DIVERIFIKASI_RT, LaporanStatus::DALAM_PROSES => $this->jalur_penanganan !== 'kades',
+            default => false,
+        };
+    }
+
+    public function isEditableByKadesForPrioritas(): bool
+    {
+        return match ($this->status) {
+            LaporanStatus::DIAJUKAN_KE_KADES,
+            LaporanStatus::DIINSTRUKSIKAN,
+            LaporanStatus::SELESAI_RT => true,
+            LaporanStatus::DALAM_PROSES,
+            LaporanStatus::DITINJAU_ULANG => $this->jalur_penanganan === 'kades',
+            default => false,
+        };
+    }
+
     public function isReportedBy(int $userId): bool
     {
         if ((int) $this->user_id === $userId) {
@@ -164,6 +212,67 @@ class Laporan extends Model
     }
 
     /**
+     * Ambil 1–3 path foto bawaan dari laporan warga untuk pengisian otomatis foto cek lapangan RT.
+     *
+     * @return list<string>
+     */
+    public function defaultVerifikasiFotoPaths(int $limit = 3): array
+    {
+        $paths = [];
+        $pushPath = static function (mixed $candidate) use (&$paths): void {
+            if (! is_string($candidate)) {
+                return;
+            }
+            $trimmed = ltrim(trim($candidate), '/');
+            if ($trimmed !== '' && ! in_array($trimmed, $paths, true)) {
+                $paths[] = $trimmed;
+            }
+        };
+
+        $pushPath($this->foto);
+
+        if ($this->exists && count($paths) < $limit) {
+            $lampiranLogs = Activity::query()
+                ->where('subject_type', self::class)
+                ->where('subject_id', $this->id)
+                ->where('log_name', 'laporan_lampiran')
+                ->orderBy('id')
+                ->get();
+
+            foreach ($lampiranLogs as $log) {
+                $extraPaths = data_get($log->properties, 'foto_paths', []);
+                if (is_array($extraPaths)) {
+                    foreach ($extraPaths as $p) {
+                        $pushPath($p);
+                    }
+                }
+            }
+        }
+
+        return array_slice($paths, 0, max(1, $limit));
+    }
+
+    /**
+     * Resolusi URL publik dari path relatif foto di disk public atau folder public/images.
+     */
+    public static function resolvePublicPathUrl(?string $path): ?string
+    {
+        if (! is_string($path) || trim($path) === '') {
+            return null;
+        }
+
+        $normalized = ltrim(trim($path), '/');
+        if (Storage::disk('public')->exists($normalized)) {
+            return Storage::disk('public')->url($normalized);
+        }
+        if (str_starts_with($normalized, 'images/') && is_file(public_path($normalized))) {
+            return asset($normalized);
+        }
+
+        return null;
+    }
+
+    /**
      * URL foto laporan utama (atau foto progres/verifikasi pertama) di storage publik.
      */
     public function resolvedFotoUrl(): ?string
@@ -176,15 +285,9 @@ class Laporan extends Model
         $candidates[] = $this->foto_sesudah;
 
         foreach ($candidates as $path) {
-            if (! is_string($path) || trim($path) === '') {
-                continue;
-            }
-            $normalized = ltrim($path, '/');
-            if (Storage::disk('public')->exists($normalized)) {
-                return Storage::disk('public')->url($normalized);
-            }
-            if (str_starts_with($normalized, 'images/') && is_file(public_path($normalized))) {
-                return asset($normalized);
+            $url = self::resolvePublicPathUrl(is_string($path) ? $path : null);
+            if ($url !== null) {
+                return $url;
             }
         }
 

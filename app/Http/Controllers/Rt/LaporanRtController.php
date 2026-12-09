@@ -9,6 +9,7 @@ use App\Models\KategoriLaporan;
 use App\Models\Laporan;
 use App\Models\LaporanProgress;
 use App\Models\Notifikasi;
+use App\Services\LaporanPrioritasService;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -19,6 +20,10 @@ use Spatie\Activitylog\Models\Activity;
 class LaporanRtController extends Controller
 {
     use InteractsWithRtScope;
+
+    public function __construct(
+        private readonly LaporanPrioritasService $prioritasService,
+    ) {}
 
     public function index(Request $request): View
     {
@@ -62,7 +67,7 @@ class LaporanRtController extends Controller
             default => null,
         };
 
-        $laporan = $query->latest()->paginate(15)->withQueryString();
+        $laporan = $query->orderByPrioritasDanPeringkat()->paginate(15)->withQueryString();
 
         return view('rt.laporan.index', [
             'laporan' => $laporan,
@@ -100,29 +105,54 @@ class LaporanRtController extends Controller
             return back()->with('error', 'Hanya laporan berstatus Baru Masuk yang dapat diverifikasi RT.');
         }
 
+        $defaultFotoLaporan = $laporan->defaultVerifikasiFotoPaths();
+        $gunakanFotoLaporan = $request->boolean('gunakan_foto_laporan', count($defaultFotoLaporan) > 0);
+        $hasUploadedPhotos = $request->hasFile('foto_verifikasi');
+        $canFallbackToLaporanPhotos = $gunakanFotoLaporan && count($defaultFotoLaporan) > 0;
+
         $validated = $request->validate([
-            'catatan_rt' => ['required', 'string', 'min:20', 'max:2000'],
+            'catatan_rt' => ['nullable', 'string'],
             'jalur_penanganan' => ['required', 'in:mandiri,kades'],
-            'foto_verifikasi' => ['required', 'array', 'min:1', 'max:3'],
+            'gunakan_foto_laporan' => ['nullable', 'boolean'],
+            'foto_verifikasi' => [
+                ($hasUploadedPhotos || ! $canFallbackToLaporanPhotos) ? 'required' : 'nullable',
+                'array',
+                'min:1',
+                'max:3',
+            ],
             'foto_verifikasi.*' => ['image', 'mimes:png,jpg,jpeg,webp', 'max:2048'],
         ], [
-            'catatan_rt.required' => 'Catatan hasil pengecekan lapangan wajib diisi.',
-            'catatan_rt.min' => 'Catatan verifikasi minimal 20 karakter.',
             'foto_verifikasi.required' => 'Unggah minimal 1 foto hasil cek lapangan.',
             'foto_verifikasi.max' => 'Maksimal 3 foto dokumentasi verifikasi.',
         ]);
 
         $storedPhotos = [];
-        foreach ($request->file('foto_verifikasi', []) as $file) {
-            $storedPhotos[] = Storage::disk('public')->putFile('verifikasi', $file);
+        if ($hasUploadedPhotos) {
+            foreach ($request->file('foto_verifikasi', []) as $file) {
+                $storedPhotos[] = Storage::disk('public')->putFile('verifikasi', $file);
+            }
+        } elseif ($canFallbackToLaporanPhotos) {
+            $storedPhotos = $defaultFotoLaporan;
         }
 
-        $laporan->update([
+        $catatanRt = trim((string) ($validated['catatan_rt'] ?? ''));
+        $catatanUntukDb = $catatanRt !== '' ? $catatanRt : null;
+        $priorityInput = $this->prioritasService->validateInput($request, false);
+
+        $updatePayload = [
             'status' => LaporanStatus::DIVERIFIKASI_RT,
-            'catatan_rt' => $validated['catatan_rt'],
+            'catatan_rt' => $catatanUntukDb,
             'jalur_penanganan' => $validated['jalur_penanganan'],
             'foto_verifikasi' => $storedPhotos,
-        ]);
+        ];
+        if ($priorityInput['has_prioritas']) {
+            $updatePayload['prioritas'] = $priorityInput['prioritas']->value;
+        }
+        if ($priorityInput['has_peringkat']) {
+            $updatePayload['peringkat_prioritas'] = $priorityInput['peringkat_prioritas'];
+        }
+
+        $laporan->update($updatePayload);
 
         activity('rt_laporan')
             ->performedOn($laporan)
@@ -133,10 +163,14 @@ class LaporanRtController extends Controller
             ])
             ->log("RT memverifikasi laporan {$laporan->nomor_laporan} (jalur: {$validated['jalur_penanganan']}).");
 
+        $pesanVerifikasi = $catatanRt !== ''
+            ? "Laporan {$laporan->nomor_laporan} telah diverifikasi Ketua RT dengan catatan: {$catatanRt}"
+            : "Laporan {$laporan->nomor_laporan} telah disetujui dan diverifikasi oleh Ketua RT.";
+
         $this->notifyWarga(
             $laporan,
             'Laporan Anda Telah Diverifikasi RT',
-            "Laporan {$laporan->nomor_laporan} telah diverifikasi Ketua RT dengan catatan: {$validated['catatan_rt']}",
+            $pesanVerifikasi,
             'success'
         );
 
@@ -157,15 +191,15 @@ class LaporanRtController extends Controller
         }
 
         $validated = $request->validate([
-            'catatan_rt' => ['required', 'string', 'min:20', 'max:2000'],
-        ], [
-            'catatan_rt.required' => 'Alasan penolakan wajib diisi.',
-            'catatan_rt.min' => 'Alasan penolakan minimal 20 karakter.',
+            'catatan_rt' => ['nullable', 'string'],
         ]);
+
+        $catatanRt = trim((string) ($validated['catatan_rt'] ?? ''));
+        $catatanUntukDb = $catatanRt !== '' ? $catatanRt : null;
 
         $laporan->update([
             'status' => LaporanStatus::DITOLAK_RT,
-            'catatan_rt' => $validated['catatan_rt'],
+            'catatan_rt' => $catatanUntukDb,
         ]);
 
         activity('rt_laporan')
@@ -174,10 +208,14 @@ class LaporanRtController extends Controller
             ->withProperties(['nomor_laporan' => $laporan->nomor_laporan])
             ->log("RT menolak laporan {$laporan->nomor_laporan}.");
 
+        $pesanTolak = $catatanRt !== ''
+            ? "Laporan {$laporan->nomor_laporan} ditolak Ketua RT: {$catatanRt}"
+            : "Laporan {$laporan->nomor_laporan} tidak disetujui pada tahap verifikasi Ketua RT.";
+
         $this->notifyWarga(
             $laporan,
             'Laporan Ditolak Ketua RT',
-            "Laporan {$laporan->nomor_laporan} ditolak Ketua RT: {$validated['catatan_rt']}",
+            $pesanTolak,
             'danger'
         );
 
@@ -312,6 +350,30 @@ class LaporanRtController extends Controller
         return redirect()
             ->route('rt.laporan.show', $laporan)
             ->with('success', "Laporan {$laporan->nomor_laporan} berhasil ditandai selesai.");
+    }
+
+    public function updatePrioritas(Request $request, Laporan $laporan): RedirectResponse
+    {
+        $this->ensureOwnedByCurrentRt($laporan->rt_id);
+        $this->authorize('verify', $laporan);
+
+        if (! $laporan->isEditableByRtForPrioritas()) {
+            return back()->with('error', 'Peringkat prioritas RT hanya dapat diatur selama laporan ditangani di tingkat RT.');
+        }
+
+        $parsed = $this->prioritasService->validateInput($request, true);
+        $this->prioritasService->updateByOfficer(
+            $laporan,
+            $parsed['prioritas'],
+            $parsed['peringkat_prioritas'],
+            Auth::user(),
+            'rt_laporan',
+            'Ketua RT'
+        );
+
+        return redirect()
+            ->route('rt.laporan.show', $laporan)
+            ->with('success', "Peringkat prioritas {$laporan->nomor_laporan} berhasil diperbarui.");
     }
 
     public function ajukanKeKades(Request $request, Laporan $laporan): RedirectResponse
